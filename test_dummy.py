@@ -199,6 +199,11 @@ class TestFindCandidates(unittest.TestCase):
         tags = ["4.0.0-rknn", "4.0.0"]
         self.assertEqual(dummy.find_candidates(tags, "3.4.3"), (None, "4.0.0"))
 
+    def test_floating_major_alias_is_not_a_release(self):
+        # "v3" is a moving alias for the newest v3 build, not a version
+        self.assertEqual(dummy.find_candidates(["2.39.0", "v3"], "2.39.0"), (None, None))
+        self.assertEqual(dummy.find_candidates(["2.39.0", "v3", "3.0.1"], "2.39.0"), (None, "3.0.1"))
+
     def test_nothing_newer(self):
         self.assertEqual(dummy.find_candidates(["2.37.2"], "2.39.0"), (None, None))
 

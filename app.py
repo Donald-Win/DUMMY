@@ -290,6 +290,10 @@ def find_candidates(tags, current: str, dismissed=frozenset()):
     for tag in tags:
         if not tag or tag in dismissed or not is_stable_tag(tag):
             continue
+        # Major-only tags such as "v3" or "v2" are floating aliases that move
+        # with each build, not releases. Only offer tags with major.minor.
+        if len(_parse_version(tag)[0]) < 2:
+            continue
         if not is_newer(current, tag):
             continue
         major = _major(tag)
