@@ -9,11 +9,31 @@ Three update strategies, auto-detected from Docker labels:
   3. env_file    - update a .env variable + replace the container.
                    Add dummy.enable=true + dummy.env_var=MY_VAR_NAME
 
+Candidate selection (every check):
+  - same-major: newest eligible tag in the running major series. Normal update
+    (Update button, auto-update if enabled).
+  - next-major: newest tag in the nearest higher major (e.g. 3.x while on 2.x).
+    Notify-only. One notification per tag. Never auto-applied. Has an Update
+    button that asks for confirmation.
+  Dismissed tags are removed BEFORE choosing, so dismissing one tag never hides
+  the rest of the series.
+
+Tag handling:
+  Only plain versions are considered, optionally with a build number (5.3.1-1)
+  or a commit hash (1.43.6.11212-fa660d0cd). Hardware variants (-rknn, -cuda,
+  -openvino ...) and other suffixes are ignored. Alpha/beta/RC tags are
+  ignored unless ALLOW_PRERELEASE=true.
+
 Safety model for docker_api and env_file replacements:
   The running container is stopped and RENAMED (not removed). The new container
   is created, started and health-checked. Only after it passes is the old one
   removed. On failure the new one is discarded and the old one is renamed back
   and restarted, so no image pull is needed to roll back.
+
+  Updates never move a container to an older version. Restoring an older
+  version is only possible through the history Restore button. When config
+  (.env / compose) is older than what is running, DUMMY offers to set the
+  config to the running version instead of touching the container.
 """
 
 import os
@@ -29,7 +49,6 @@ import subprocess
 import threading
 import contextlib
 from datetime import datetime
-from functools import wraps
 
 import yaml
 from flask import Flask, render_template_string, request, jsonify, Response, abort
@@ -190,57 +209,108 @@ def _job_done(job_id, success: bool, message: str = "", error: str = ""):
 
 
 # ---------------------------------------------------------------------------
-# Tag filtering
+# Tag parsing and candidate selection
 # ---------------------------------------------------------------------------
-_PRE_WORDS = r"alpha|beta|rc|nightly|edge|dev|devel|develop|development|unstable|next|git|test|snapshot|experimental|staging|canary|preview|prerelease|pre-release"
-_CI_WORDS  = r"pr|feature|feat|fix|hotfix|refs|sha|build|ci|main|master"
-_PRE_RE    = re.compile(rf"(?:^|[-_.])(?:{_PRE_WORDS})(?=$|[-_.\d])", re.I)
-_CI_RE     = re.compile(rf"(?:^|[-_.])(?:{_CI_WORDS})(?=$|[-_.\d])", re.I)
-_ARCH_RE   = re.compile(r"(?:^|[-_.])(?:amd64|arm64v8|arm64|armhf|arm32v7|armv7|armv6|aarch64|i386|ppc64le|s390x|linux)(?=$|[-_.])", re.I)
-# Hardware/runtime variants of the same release, not newer versions
-_VARIANT_RE = re.compile(r"-(?:openvino|cuda|rocm|tensorrt|gpu|cpu|onnx|mlkit|coreml)(?=$|[-.])", re.I)
-_LS_RE      = re.compile(r"-ls\d+|-lt\d+-", re.I)
-_VERSION_RE = re.compile(r"^(?:version-|[vV])?\d+([.\-]\d+)*([.\-][a-zA-Z0-9]+)?$")
-_NUM_RE     = re.compile(r"^(?:version-|[vV])?(\d+(?:[.\-]\d+)*)")
+# A tag is considered only if it is a plain version, optionally followed by:
+#   -<digits>   build number            (qBittorrent 5.3.1-1)
+#   -<hex>      commit hash             (Plex 1.43.6.11212-fa660d0cd)
+#   -<prerelease word>                  (only when ALLOW_PRERELEASE=true)
+# Anything else (-rknn, -cuda, -openvino, -alpine, -ls123, -develop ...) is a
+# variant or non-release build. This is an allowlist on purpose: a hardware
+# variant nobody has thought of yet is still rejected.
+_TAG_PARSE_RE = re.compile(
+    r"^(?:version-|v)?(\d+(?:\.\d+)*)"
+    r"(?:-(\d+|[0-9a-f]{7,40}|(?:alpha|beta|rc|nightly|dev|preview|pre)[.\-]?\d*))?$",
+    re.I,
+)
+_PRE_SUFFIX_RE = re.compile(r"(?:alpha|beta|rc|nightly|dev|preview|pre)", re.I)
+
+
+def _parse_version(tag: str):
+    """
+    Returns (core, rank) or None.
+      core: numeric version tuple, e.g. (2, 39, 0)
+      rank: tiebreak for equal cores, lowest to highest:
+            pre-release < hash-suffixed < plain < numbered build
+    """
+    m = _TAG_PARSE_RE.match(tag or "")
+    if not m:
+        return None
+    core = tuple(int(n) for n in m.group(1).split("."))
+    suffix = m.group(2)
+    if suffix is None:
+        rank = (0, 1)
+    elif suffix.isdigit():
+        rank = (int(suffix), 1)
+    elif _PRE_SUFFIX_RE.match(suffix):
+        rank = (-1, 0)
+    else:
+        rank = (0, 0)
+    return core, rank
+
+
+def _major(tag: str):
+    p = _parse_version(tag)
+    return p[0][0] if p else None
 
 
 def is_stable_tag(tag: str) -> bool:
-    if not tag or not TAG_RE.match(tag):
+    p = _parse_version(tag)
+    if p is None:
         return False
-    if _CI_RE.search(tag) or _ARCH_RE.search(tag) or _VARIANT_RE.search(tag) or _LS_RE.search(tag):
+    if p[1][0] == -1 and not ALLOW_PRERELEASE:
         return False
-    if not ALLOW_PRERELEASE and _PRE_RE.search(tag):
-        return False
-    return bool(_VERSION_RE.match(tag))
-
-
-def version_tuple(tag: str) -> tuple:
-    """Compare on the leading numeric version only, so hash suffixes don't count."""
-    m = _NUM_RE.match(tag or "")
-    if not m:
-        return (0,)
-    return tuple(int(n) for n in re.split(r"[.\-]", m.group(1)))
+    return True
 
 
 def is_newer(current: str, candidate: str) -> bool:
-    try:
-        return version_tuple(candidate) > version_tuple(current)
-    except Exception:
+    """True if candidate is a higher version than current. Unparseable tags are never newer."""
+    a, b = _parse_version(current), _parse_version(candidate)
+    if a is None or b is None:
         return False
+    return b > a
 
 
-def _find_newest_tag(tags, current_tag: str):
-    newest = None
+def find_candidates(tags, current: str, dismissed=frozenset()):
+    """
+    Returns (same_major, next_major):
+      same_major - newest eligible tag in the current major series
+      next_major - newest eligible tag in the nearest higher major
+    Dismissed tags are skipped BEFORE choosing, so dismissing one tag never
+    hides the rest of the series.
+    """
+    cur_major = _major(current)
+    if cur_major is None:
+        return None, None
+
+    same = None
+    next_major = None
+    next_major_num = None
+
     for tag in tags:
-        if not tag or not is_stable_tag(tag) or not is_newer(current_tag, tag):
+        if not tag or tag in dismissed or not is_stable_tag(tag):
             continue
-        if newest is None or is_newer(newest, tag):
-            newest = tag
-    return newest
+        if not is_newer(current, tag):
+            continue
+        major = _major(tag)
+        if major is None:
+            continue
+        if major == cur_major:
+            if same is None or is_newer(same, tag):
+                same = tag
+        elif major > cur_major:
+            if next_major_num is None or major < next_major_num:
+                next_major_num, next_major = major, tag
+            elif major == next_major_num and is_newer(next_major, tag):
+                next_major = tag
+
+    return same, next_major
 
 
 # ---------------------------------------------------------------------------
-# Registry queries
+# Registry queries. Each returns the full list of tag names, or None when the
+# registry could not be read completely. A partial list is treated as a
+# failure, because a missing page could hide the newest release.
 # ---------------------------------------------------------------------------
 
 def _req_get(url: str, headers: dict = None, timeout: int = 10, max_attempts: int = 3):
@@ -273,33 +343,26 @@ def _ghcr_headers() -> dict:
     return h
 
 
-def query_dockerhub(org: str, repo: str, current_tag: str):
-    """
-    Returns the newest stable tag, current_tag if the lookup succeeded and
-    nothing newer exists, or None if the registry could not be read.
-    """
+def _fetch_dockerhub_tags(org: str, repo: str):
     url = f"https://hub.docker.com/v2/repositories/{org}/{repo}/tags?page_size=100&ordering=last_updated"
-    all_tags, page, fetched = [], 0, False
+    tags, pages = [], 0
     try:
-        while url and page < 5:
-            page += 1
+        while url and pages < 10:
+            pages += 1
             resp = _req_get(url)
             if resp is None or resp.status_code != 200:
-                log.warning("DockerHub %s/%s HTTP %s", org, repo,
+                log.warning("DockerHub %s/%s page %d HTTP %s", org, repo, pages,
                             resp.status_code if resp is not None else "no-response")
-                break
-            fetched = True
+                return None
             remaining = resp.headers.get("X-RateLimit-Remaining")
             if remaining and int(remaining) < 10:
                 log.warning("DockerHub rate limit low: %s requests remaining", remaining)
             body = resp.json()
-            all_tags.extend(t["name"] for t in body.get("results", []))
+            tags.extend(t["name"] for t in body.get("results", []))
             url = body.get("next")
-        if not fetched:
-            return None
-        return _find_newest_tag(all_tags, current_tag) or current_tag
+        return tags
     except Exception as exc:
-        log.error("query_dockerhub %s/%s: %s", org, repo, exc)
+        log.error("_fetch_dockerhub_tags %s/%s: %s", org, repo, exc)
         return None
 
 
@@ -314,107 +377,84 @@ def _parse_link_next(link_header: str) -> str:
     return ""
 
 
-def _query_ghcr_registry_api(org: str, repo: str, current_tag: str):
+def _fetch_ghcr_registry_tags(org: str, repo: str):
     """
-    Docker Registry v2 API on ghcr.io. Tags sort alphabetically, so the scan
-    starts at current_tag. Returns the newest tag, current_tag if the registry
-    was read but nothing newer exists, or None if it could not be read.
+    Docker Registry v2 API on ghcr.io. Works anonymously for public images and
+    returns the complete tag list. No sort cursor is used, so tags are never
+    skipped by lexical order (10.0.0 sorts before 9.1.0).
     """
     image_path = f"{org}/{repo}"
     try:
-        tok_resp = _req_get(f"https://ghcr.io/token?scope=repository:{image_path}:pull")
-        if tok_resp is None or tok_resp.status_code != 200:
+        tok = _req_get(f"https://ghcr.io/token?scope=repository:{image_path}:pull")
+        if tok is None or tok.status_code != 200:
             log.warning("GHCR token %s HTTP %s", image_path,
-                        tok_resp.status_code if tok_resp is not None else "no-response")
+                        tok.status_code if tok is not None else "no-response")
             return None
-        token = tok_resp.json().get("token")
+        token = tok.json().get("token")
         if not token:
             return None
         headers = {"Authorization": f"Bearer {token}"}
-        fetched = {"ok": False}
-
-        def _fetch_pages(start_url: str, max_pages: int) -> list:
-            tags, url, page = [], start_url, 0
-            while url and page < max_pages:
-                page += 1
-                resp = _req_get(url, headers=headers)
-                if resp is None or resp.status_code != 200:
-                    log.warning("GHCR tags %s page %d HTTP %s", image_path, page,
-                                resp.status_code if resp is not None else "no-response")
-                    break
-                fetched["ok"] = True
-                tags.extend(resp.json().get("tags") or [])
-                url = _parse_link_next(resp.headers.get("Link", ""))
-            return tags
-
-        cursor_url = f"https://ghcr.io/v2/{image_path}/tags/list?n=500&last={current_tag}"
-        result = _find_newest_tag(_fetch_pages(cursor_url, max_pages=20), current_tag)
-        if result:
-            return result
-
-        result = _find_newest_tag(
-            _fetch_pages(f"https://ghcr.io/v2/{image_path}/tags/list?n=1000", max_pages=5),
-            current_tag,
-        )
-        if result:
-            return result
-        return current_tag if fetched["ok"] else None
+        tags, url, pages = [], f"https://ghcr.io/v2/{image_path}/tags/list?n=1000", 0
+        while url and pages < 20:
+            pages += 1
+            resp = _req_get(url, headers=headers)
+            if resp is None or resp.status_code != 200:
+                log.warning("GHCR tags %s page %d HTTP %s", image_path, pages,
+                            resp.status_code if resp is not None else "no-response")
+                return None
+            tags.extend(resp.json().get("tags") or [])
+            url = _parse_link_next(resp.headers.get("Link", ""))
+        return tags
     except Exception as exc:
-        log.error("_query_ghcr_registry_api %s/%s: %s", org, repo, exc)
+        log.error("_fetch_ghcr_registry_tags %s: %s", image_path, exc)
         return None
 
 
-def query_ghcr(org: str, repo: str, current_tag: str):
-    # Attempt 1: GitHub Packages API (org, then user). Needs a token for some packages.
+def _fetch_ghcr_packages_tags(org: str, repo: str):
+    """
+    GitHub Packages API fallback, used only if the registry read fails. GitHub
+    lists the newest versions first, so the first page covers the newest tags.
+    Some packages need GITHUB_TOKEN.
+    """
     try:
-        url = f"https://api.github.com/orgs/{org}/packages/container/{repo}/versions?per_page=100"
-        resp = _req_get(url, headers=_ghcr_headers())
-        if resp is not None and resp.status_code in (401, 404):
-            url = f"https://api.github.com/users/{org}/packages/container/{repo}/versions?per_page=100"
+        for owner in ("orgs", "users"):
+            url = f"https://api.github.com/{owner}/{org}/packages/container/{repo}/versions?per_page=100"
             resp = _req_get(url, headers=_ghcr_headers())
-        if resp is not None and resp.status_code == 200:
-            all_tags = []
-            for version in resp.json():
-                all_tags.extend(version.get("metadata", {}).get("container", {}).get("tags", []))
-            result = _find_newest_tag(all_tags, current_tag)
-            if result is not None:
-                return result
+            if resp is not None and resp.status_code == 200:
+                tags = []
+                for version in resp.json():
+                    tags.extend(version.get("metadata", {}).get("container", {}).get("tags", []))
+                return tags
+        return None
     except Exception as exc:
-        log.warning("GHCR packages API %s/%s error: %s", org, repo, exc)
-
-    # Attempt 2: registry v2 API, works anonymously for public images
-    return _query_ghcr_registry_api(org, repo, current_tag)
+        log.error("_fetch_ghcr_packages_tags %s/%s: %s", org, repo, exc)
+        return None
 
 
-def _split_image(image_ref: str):
-    """'registry:5000/repo/name:tag' -> ('registry:5000/repo/name', 'tag'). Digests are dropped."""
-    ref = (image_ref or "").split("@", 1)[0]
-    last_slash = ref.rfind("/")
-    colon = ref.rfind(":")
-    if colon > last_slash:
-        return ref[:colon], ref[colon + 1:]
-    return ref, "latest"
-
-
-def get_latest_tag(image: str, current_tag: str):
+def get_registry_tags(image: str):
+    """All tag names for an image, or None if no registry could be read."""
     try:
         img = image.strip()
         if img.startswith("ghcr.io/"):
             parts = img[len("ghcr.io/"):].split("/")
-            if len(parts) >= 2:
-                return query_ghcr(parts[0], parts[1], current_tag)
+            if len(parts) < 2:
+                return None
+            tags = _fetch_ghcr_registry_tags(parts[0], parts[1])
+            if tags is None:
+                tags = _fetch_ghcr_packages_tags(parts[0], parts[1])
+            return tags
         if img.startswith("lscr.io/linuxserver/"):
-            return query_dockerhub("linuxserver", img.split("/")[-1], current_tag)
+            return _fetch_dockerhub_tags("linuxserver", img.split("/")[-1])
         for prefix in ("docker.io/", "index.docker.io/"):
             if img.startswith(prefix):
                 img = img[len(prefix):]
                 break
         parts = img.split("/")
         if len(parts) == 1:
-            return query_dockerhub("library", parts[0], current_tag)
-        return query_dockerhub(parts[-2], parts[-1], current_tag)
+            return _fetch_dockerhub_tags("library", parts[0])
+        return _fetch_dockerhub_tags(parts[-2], parts[-1])
     except Exception as exc:
-        log.error("get_latest_tag %s: %s", image, exc)
+        log.error("get_registry_tags %s: %s", image, exc)
         return None
 
 
@@ -452,7 +492,7 @@ def get_changelog(image: str, label_override: str = None):
 # ---------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 
 _MIGRATIONS = [
     (1, """CREATE TABLE IF NOT EXISTS version_history (
@@ -464,6 +504,13 @@ _MIGRATIONS = [
     (2, """CREATE TABLE IF NOT EXISTS dismissed_updates (
                container TEXT, tag TEXT, dismissed_at TEXT,
                PRIMARY KEY (container, tag))"""),
+    (3, "ALTER TABLE available_updates ADD COLUMN major_tag TEXT"),
+    (3, """CREATE TABLE IF NOT EXISTS major_notified (
+               container TEXT, tag TEXT, notified_at TEXT,
+               PRIMARY KEY (container, tag))"""),
+    (3, """CREATE TABLE IF NOT EXISTS check_state (
+               container TEXT PRIMARY KEY,
+               last_attempt TEXT, last_success TEXT, last_error TEXT)"""),
 ]
 
 
@@ -499,7 +546,12 @@ def init_db():
         for version, sql in _MIGRATIONS:
             if version > current:
                 log.info("DB migration: applying schema v%d", version)
-                conn.executescript(sql)
+                try:
+                    conn.executescript(sql)
+                except sqlite3.OperationalError as exc:
+                    # Column already present (e.g. from a dev build): nothing to do
+                    if "duplicate column" not in str(exc).lower():
+                        raise
                 conn.execute("INSERT OR REPLACE INTO schema_version VALUES (?)", (version,))
     log.info("DB schema up to date (v%d)", _SCHEMA_VERSION)
 
@@ -530,13 +582,21 @@ def get_history(container: str) -> list:
         return []
 
 
-def save_available_update(container: str, tag: str):
+def store_candidates(container: str, same, major, when: str):
+    """Replace the stored same-major and next-major candidates for a container."""
     try:
         with _db() as conn:
-            conn.execute("INSERT OR REPLACE INTO available_updates VALUES (?,?,?)",
-                         (container, tag, datetime.now().isoformat()))
+            if same is None and major is None:
+                conn.execute("DELETE FROM available_updates WHERE container=?", (container,))
+            else:
+                conn.execute(
+                    "INSERT INTO available_updates (container, available_tag, checked_at, major_tag) "
+                    "VALUES (?,?,?,?) ON CONFLICT(container) DO UPDATE SET "
+                    "available_tag=excluded.available_tag, checked_at=excluded.checked_at, "
+                    "major_tag=excluded.major_tag",
+                    (container, same, when, major))
     except Exception as exc:
-        log.error("save_available_update: %s", exc)
+        log.error("store_candidates: %s", exc)
 
 
 def clear_available_update(container: str):
@@ -547,13 +607,52 @@ def clear_available_update(container: str):
         log.error("clear_available_update: %s", exc)
 
 
-def is_dismissed(container: str, tag: str) -> bool:
+def record_check(container: str, when: str, error: str = ""):
+    """Record a check attempt. An empty error means the registry read succeeded."""
     try:
         with _db() as conn:
-            return conn.execute("SELECT 1 FROM dismissed_updates WHERE container=? AND tag=?",
+            if error:
+                conn.execute(
+                    "INSERT INTO check_state (container, last_attempt, last_success, last_error) "
+                    "VALUES (?,?,NULL,?) ON CONFLICT(container) DO UPDATE SET "
+                    "last_attempt=excluded.last_attempt, last_error=excluded.last_error",
+                    (container, when, error))
+            else:
+                conn.execute(
+                    "INSERT INTO check_state (container, last_attempt, last_success, last_error) "
+                    "VALUES (?,?,?,NULL) ON CONFLICT(container) DO UPDATE SET "
+                    "last_attempt=excluded.last_attempt, last_success=excluded.last_success, "
+                    "last_error=NULL",
+                    (container, when, when))
+    except Exception as exc:
+        log.error("record_check: %s", exc)
+
+
+def was_major_notified(container: str, tag: str) -> bool:
+    try:
+        with _db() as conn:
+            return conn.execute("SELECT 1 FROM major_notified WHERE container=? AND tag=?",
                                 (container, tag)).fetchone() is not None
     except Exception:
-        return False
+        return True   # fail closed: a missed ping beats a notification loop
+
+
+def mark_major_notified(container: str, tag: str):
+    try:
+        with _db() as conn:
+            conn.execute("INSERT OR IGNORE INTO major_notified (container, tag, notified_at) VALUES (?,?,?)",
+                         (container, tag, datetime.now().isoformat()))
+    except Exception as exc:
+        log.error("mark_major_notified: %s", exc)
+
+
+def get_dismissed_tags(container: str) -> set:
+    try:
+        with _db() as conn:
+            return {r[0] for r in conn.execute(
+                "SELECT tag FROM dismissed_updates WHERE container=?", (container,))}
+    except Exception:
+        return set()
 
 
 def dismiss_update(container: str, tag: str):
@@ -578,7 +677,7 @@ def undismiss_update(container: str, tag: str = None):
 
 
 def _fetch_container_data_bulk(container_names: list) -> dict:
-    """One DB round-trip for available updates, history and dismissals."""
+    """One DB round-trip for candidates, check state, history and dismissals."""
     if not container_names:
         return {}
     try:
@@ -586,8 +685,11 @@ def _fetch_container_data_bulk(container_names: list) -> dict:
         ph = ",".join("?" * len(container_names))
         with _db() as conn:
             avail = {r[0]: (r[1], r[2]) for r in conn.execute(
-                f"SELECT container, available_tag, checked_at FROM available_updates WHERE container IN ({ph})",
-                container_names)}
+                f"SELECT container, available_tag, major_tag FROM available_updates "
+                f"WHERE container IN ({ph})", container_names)}
+            state = {r[0]: (r[1], r[2], r[3]) for r in conn.execute(
+                f"SELECT container, last_attempt, last_success, last_error FROM check_state "
+                f"WHERE container IN ({ph})", container_names)}
             hist_raw: dict = {}
             for r in conn.execute(
                     f"SELECT container, tag, deployed_at, status FROM version_history "
@@ -601,13 +703,19 @@ def _fetch_container_data_bulk(container_names: list) -> dict:
 
         result = {}
         for name in container_names:
-            av_tag, checked_at = avail.get(name, (None, ""))
-            if av_tag and not is_stable_tag(av_tag):
-                av_tag = None
+            same, major = avail.get(name, (None, None))
+            if same and not is_stable_tag(same):
+                same = None
+            if major and not is_stable_tag(major):
+                major = None
+            attempt, success, error = state.get(name, (None, None, None))
             dismissed_list = dismissed.get(name, [])
             result[name] = {
-                "available_tag": av_tag,
-                "checked_at": checked_at or "",
+                "available_tag": same,
+                "major_tag": major,
+                "last_attempt": attempt or "",
+                "last_success": success or "",
+                "last_error": error or "",
                 "history": hist_raw.get(name, [])[:limit],
                 "dismissed": dismissed_list,
                 "dismissed_tags": {d["tag"] for d in dismissed_list},
@@ -619,16 +727,19 @@ def _fetch_container_data_bulk(container_names: list) -> dict:
 
 
 def cleanup_stale_containers():
-    """Drop update/dismiss rows for containers that no longer exist. History is kept."""
+    """Drop candidate, check-state and dismissal rows for containers that no longer exist. History is kept."""
     try:
         live = {c.name for c in get_docker_client().containers.list(all=True)}
         with _db() as conn:
-            stale = [r[0] for r in conn.execute("SELECT DISTINCT container FROM available_updates")
-                     if r[0] not in live]
+            stale = set()
+            for table in ("available_updates", "check_state", "dismissed_updates"):
+                stale.update(r[0] for r in conn.execute(f"SELECT DISTINCT container FROM {table}")
+                             if r[0] not in live)
             if stale:
+                stale = sorted(stale)
                 ph = ",".join("?" * len(stale))
-                conn.execute(f"DELETE FROM available_updates WHERE container IN ({ph})", stale)
-                conn.execute(f"DELETE FROM dismissed_updates WHERE container IN ({ph})", stale)
+                for table in ("available_updates", "check_state", "dismissed_updates"):
+                    conn.execute(f"DELETE FROM {table} WHERE container IN ({ph})", stale)
                 log.info("Cleaned up stale rows for: %s", ", ".join(stale))
     except Exception as exc:
         log.warning("cleanup_stale_containers: %s", exc)
@@ -1187,6 +1298,16 @@ def get_image_parts(container_obj):
     return _split_image(ref)
 
 
+def _split_image(image_ref: str):
+    """'registry:5000/repo/name:tag' -> ('registry:5000/repo/name', 'tag'). Digests are dropped."""
+    ref = (image_ref or "").split("@", 1)[0]
+    last_slash = ref.rfind("/")
+    colon = ref.rfind(":")
+    if colon > last_slash:
+        return ref[:colon], ref[colon + 1:]
+    return ref, "latest"
+
+
 def _effective_current(strategy_cfg: dict, run_tag: str, env_vars: dict) -> str:
     """The version DUMMY considers 'current' for a container: .env / compose file / running image."""
     if strategy_cfg["strategy"] == STRATEGY_ENV_FILE:
@@ -1218,15 +1339,30 @@ def get_monitored_containers() -> list:
             pinned = dummy_labels.get("pin", "").lower() == "true"
             current = _effective_current(cfg, run_tag, env_vars)
             drift = current != run_tag and cfg["strategy"] != STRATEGY_DOCKER_API
+            # Config newer than running: the config asks for an upgrade.
+            config_ahead = drift and is_newer(run_tag, current)
+            # Config older than running: the container is ahead of config. Offer
+            # to fix the config. Never move the container backwards.
+            config_behind = drift and is_newer(current, run_tag)
 
             d = db_data.get(c.name, {})
+            dismissed = d.get("dismissed_tags", set())
+
             available = None if pinned else d.get("available_tag")
-            if available and available in d.get("dismissed_tags", set()):
+            major = None if pinned else d.get("major_tag")
+            if available in dismissed:
                 available = None
-            # Config says one version but the container runs another: offer to reconcile
-            if drift and not pinned and not available:
-                available = current
-            has_update = bool(available) and not pinned and available != run_tag
+            if major in dismissed:
+                major = None
+
+            if config_ahead and not pinned and current not in dismissed:
+                if _major(current) == _major(run_tag):
+                    available = available or current
+                else:
+                    major = major or current
+
+            has_update = bool(available) and not pinned and is_newer(run_tag, available)
+            major_ok = bool(major) and not pinned and is_newer(run_tag, major)
 
             items.append({
                 "container": c.name,
@@ -1234,8 +1370,10 @@ def get_monitored_containers() -> list:
                 "current_tag": current,
                 "running_tag": run_tag,
                 "drift": drift,
-                "available_tag": available,
+                "available_tag": available if has_update else None,
                 "has_update": has_update,
+                "major_tag": major if major_ok else None,
+                "sync_tag": run_tag if config_behind else None,
                 "pinned": pinned,
                 "status": c.status,
                 "strategy": cfg["strategy"],
@@ -1243,7 +1381,9 @@ def get_monitored_containers() -> list:
                 "changelog": get_changelog(image, dummy_labels.get("changelog")),
                 "history": d.get("history", []),
                 "dismissed": d.get("dismissed", []),
-                "checked_at": d.get("checked_at", ""),
+                "last_attempt": d.get("last_attempt", ""),
+                "last_success": d.get("last_success", ""),
+                "last_error": d.get("last_error", ""),
                 "_strategy_cfg": cfg,
             })
     except Exception as exc:
@@ -1424,7 +1564,7 @@ def _update_compose(obj, container, cfg, new_tag, jl, status) -> dict:
 
 
 def update_service(container: str, new_tag: str, job_id: str = None,
-                   history_status: str = "deployed") -> dict:
+                   history_status: str = "deployed", allow_downgrade: bool = False) -> dict:
     def jl(msg, level="info"):
         _jlog(job_id, msg, level)
 
@@ -1450,6 +1590,12 @@ def update_service(container: str, new_tag: str, job_id: str = None,
             return {"success": False, "error": "Cannot determine image name"}
         cfg = _resolve_strategy(container, _get_dummy_labels(obj))
         strategy = cfg["strategy"]
+
+        # Downgrades only happen through the history Restore path (allow_downgrade=True)
+        if not allow_downgrade and is_newer(new_tag, run_tag):
+            return {"success": False,
+                    "error": f"Refusing to downgrade {container} from {run_tag} to {new_tag}. "
+                             f"Use Restore from history to roll back."}
 
         jl(f"Container:  {container}")
         jl(f"Strategy:   {STRATEGY_LABELS[strategy]}")
@@ -1498,7 +1644,47 @@ def rollback_service(container: str, target_tag: str = None, job_id: str = None)
         return {"success": False, "error": "Invalid target tag"}
 
     jl(f"Rolling back {container} to {target_tag}")
-    return update_service(container, target_tag, job_id=job_id, history_status="rolled_back")
+    return update_service(container, target_tag, job_id=job_id,
+                          history_status="rolled_back", allow_downgrade=True)
+
+
+def sync_config_to_running(container: str) -> dict:
+    """
+    Edit the config (.env variable or compose image tag) to match the version the
+    container is running. The container itself is not touched. Only runs when
+    config is OLDER than running, so it can never move anything backwards.
+    """
+    if not NAME_RE.match(container or ""):
+        return {"success": False, "error": "Invalid container name"}
+    try:
+        obj = get_docker_client().containers.get(container)
+    except dockerlib.errors.NotFound:
+        return {"success": False, "error": f"Container {container} not found"}
+    if not _is_monitored(obj):
+        return {"success": False, "error": f"{container} is not monitored by DUMMY"}
+
+    _, run_tag = get_image_parts(obj)
+    cfg = _resolve_strategy(container, _get_dummy_labels(obj))
+    if cfg["strategy"] == STRATEGY_DOCKER_API:
+        return {"success": False, "error": "Docker API containers have no config file to sync"}
+
+    current = _effective_current(cfg, run_tag, read_env_cached())
+    if current == run_tag:
+        return {"success": True, "message": f"Config already matches {run_tag}"}
+    if not is_newer(current, run_tag):
+        return {"success": False,
+                "error": f"Config ({current}) is not older than running ({run_tag}). Use Update instead."}
+
+    if cfg["strategy"] == STRATEGY_ENV_FILE:
+        where = f"{cfg['env_var']} in .env"
+        ok = write_env_var(cfg["env_var"], run_tag)
+    else:
+        where = f"{cfg['compose_svc']} in {cfg['compose_file']}"
+        ok, _ = set_compose_image_tag(cfg["compose_file"], cfg["compose_svc"], run_tag)
+    if not ok:
+        return {"success": False, "error": f"Failed to write {where}"}
+    _jlog(None, f"Config synced: {where} → {run_tag}")
+    return {"success": True, "message": f"Config set to {run_tag}"}
 
 
 # ---------------------------------------------------------------------------
@@ -1506,24 +1692,55 @@ def rollback_service(container: str, target_tag: str = None, job_id: str = None)
 # ---------------------------------------------------------------------------
 
 def _check_one_container(item: dict, job_id: str = None):
+    """
+    Check one container's registry. Returns (container, current, same_major) when a
+    same-major update is available, otherwise None. A next-major release is
+    recorded and notified once, but never returned here, so it is never
+    auto-applied.
+    """
     container, image, current = item["container"], item["image"], item["current_tag"]
+    running = item["running_tag"]
     if image == "unknown":
         return None
     _jlog(job_id, f"Checking {container} ({current})...")
-    latest = get_latest_tag(image, current)
-    if latest is None:
-        _jlog(job_id, "  → Registry lookup failed, keeping previous result", "warn")
+
+    now = datetime.now().isoformat()
+    tags = get_registry_tags(image)
+    if tags is None:
+        record_check(container, now, error="registry unreachable")
+        _jlog(job_id, "  → Registry lookup failed; keeping the last good result", "warn")
         return None
-    if latest == current:
-        clear_available_update(container)   # stale badges go away once we're current
+
+    same, major = find_candidates(tags, current, get_dismissed_tags(container))
+    # Never offer something at or below what is running
+    if same and not is_newer(running, same):
+        same = None
+    if major and not is_newer(running, major):
+        major = None
+
+    store_candidates(container, same, major, now)
+    record_check(container, now)
+
+    if not same and not major:
         _jlog(job_id, "  → Up to date")
         return None
-    if is_dismissed(container, latest):
-        _jlog(job_id, f"  → {latest} available but dismissed")
-        return None
-    _jlog(job_id, f"  → Update available: {latest}")
-    save_available_update(container, latest)
-    return (container, current, latest)
+
+    if same:
+        _jlog(job_id, f"  → Update available: {same}")
+    if major:
+        _jlog(job_id, f"  → Major release available: {major} (notify only)")
+        if not was_major_notified(container, major):
+            notify(f"Major update available: {container} {major}",
+                   f"You are on {running}. {major} is out. Read the changelog before upgrading. "
+                   f"Nothing has been changed.",
+                   priority="3", tags="information_source")
+            send_webhook("major_available", {"container": container,
+                                             "running_tag": running, "major_tag": major})
+            mark_major_notified(container, major)
+
+    if same:
+        return (container, current, same)
+    return None
 
 
 def _check_once(job_id: str = None, target_container: str = None) -> str:
@@ -1560,6 +1777,7 @@ def _check_once(job_id: str = None, target_container: str = None) -> str:
                 continue
             updates_found.append(result)
 
+            # Auto-update only ever applies same-major releases
             if cfg["auto_update"] and item["status"] == "running" and not item["pinned"]:
                 jl(f"  → AUTO_UPDATE: applying {result[2]}...")
                 res = update_service(name, result[2], job_id=job_id)
@@ -1577,7 +1795,7 @@ def _check_once(job_id: str = None, target_container: str = None) -> str:
                          "updates": [{"container": n, "from": c, "to": l} for n, c, l in pending]})
             jl(f"Found {len(pending)} pending update(s). Notifications sent.")
         else:
-            jl("All containers are up to date.")
+            jl("No pending same-major updates.")
         return "ok"
 
     except Exception as exc:
@@ -1757,6 +1975,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
 .btn-primary:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 4px 14px rgba(99,102,241,.4)}
 .btn-warn{background:rgba(245,158,11,.15);color:#f59e0b;border:1px solid rgba(245,158,11,.3)}
 .btn-warn:hover:not(:disabled){background:rgba(245,158,11,.25)}
+.btn-major{background:rgba(129,140,248,.15);color:#c7d2fe;border:1px solid rgba(129,140,248,.4)}
+.btn-major:hover:not(:disabled){background:rgba(129,140,248,.28)}
 .btn-sm{padding:4px 10px;font-size:.78em;border-radius:6px}
 .btn-dismiss{background:rgba(100,116,139,.12);color:var(--text-lo);border:1px solid rgba(100,116,139,.2)}
 .btn-dismiss:hover{background:rgba(100,116,139,.25);color:var(--text-md)}
@@ -1778,6 +1998,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
 .b-running {background:rgba(52,211,153,.15);color:#34d399;border:1px solid rgba(52,211,153,.3)}
 .b-stopped {background:rgba(248,113,113,.15);color:#f87171;border:1px solid rgba(248,113,113,.3)}
 .b-update  {background:rgba(245,158,11,.15);color:#f59e0b;border:1px solid rgba(245,158,11,.3)}
+.b-major   {background:rgba(129,140,248,.15);color:#c7d2fe;border:1px solid rgba(129,140,248,.4);font-size:.68em}
 .b-drift   {background:rgba(245,158,11,.1);color:#f59e0b;border:1px dashed rgba(245,158,11,.4);font-size:.68em}
 .b-strategy{background:rgba(99,102,241,.1);color:#a5b4fc;border:1px solid rgba(99,102,241,.2);font-size:.68em}
 .b-pinned  {background:rgba(148,163,184,.1);color:var(--text-md);border:1px solid rgba(148,163,184,.25);font-size:.68em}
@@ -1790,6 +2011,14 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
 .val{font-family:monospace;background:var(--val-bg);border:1px solid var(--val-border);
      padding:2px 9px;border-radius:5px;font-size:.84em;color:var(--val-text)}
 .val.available{background:rgba(245,158,11,.12);border-color:rgba(245,158,11,.3);color:#fbbf24}
+.val.major{border-color:rgba(129,140,248,.4);color:#c7d2fe}
+.major-bar{background:rgba(129,140,248,.08);border:1px dashed rgba(129,140,248,.35);
+  border-radius:10px;padding:10px 12px;margin-bottom:12px;display:flex;flex-direction:column;gap:8px}
+.major-txt{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.major-lbl{font-size:.72em;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:#a5b4fc}
+.major-note{font-size:.78em;color:var(--text-lo);line-height:1.4}
+.check-err{background:rgba(248,113,113,.1);border:1px solid rgba(248,113,113,.3);color:#f87171;
+  border-radius:8px;padding:8px 10px;font-size:.8em;margin-bottom:10px}
 .history-block{margin-bottom:12px}
 .history-lbl{font-size:.75em;font-weight:700;text-transform:uppercase;letter-spacing:.07em;
              color:var(--text-lo);margin-bottom:8px}
@@ -1804,7 +2033,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
 .h-previous{background:rgba(100,116,139,.1);color:var(--text-md)}
 .btns{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .msg{padding:10px 14px;border-radius:8px;margin-bottom:10px;display:none;font-size:.87em}
-.checked-at{font-size:.75em;color:var(--text-lo);margin-top:4px;font-style:italic}
+.checked-at{font-size:.75em;color:var(--text-lo);margin-top:8px;font-style:italic}
 .overlay{position:fixed;inset:0;background:rgba(0,0,0,.6);backdrop-filter:blur(4px);z-index:1000;
          display:flex;align-items:center;justify-content:center;
          opacity:0;pointer-events:none;transition:opacity .2s}
@@ -1944,7 +2173,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
   </div>
 
     {% for u in containers %}
-    <div class="card {% if u.has_update %}has-update{% endif %} {% if u.status != 'running' %}stopped-card{% endif %}"
+    <div class="card {% if u.has_update or u.major_tag %}has-update{% endif %} {% if u.status != 'running' %}stopped-card{% endif %}"
          id="card-{{ u.container }}">
       <div class="card-header">
         <div class="card-left">
@@ -1959,6 +2188,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
           {% elif u.has_update %}
           <span class="badge b-update">&#x2B06; {{ u.available_tag }}</span>
           {% endif %}
+          {% if u.major_tag and not u.pinned %}<span class="badge b-major">Major {{ u.major_tag }}</span>{% endif %}
         </div>
       </div>
 
@@ -1992,6 +2222,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
         <div class="msg msg-ok"  id="msg-ok-{{ u.container }}"></div>
         <div class="msg msg-err" id="msg-err-{{ u.container }}"></div>
 
+        {% if u.last_error %}
+        <div class="check-err">&#9888; Last check failed ({{ u.last_error }}){% if u.last_attempt %} at {{ u.last_attempt[:16]|replace("T", " ") }}{% endif %}. Showing the last good result.</div>
+        {% endif %}
+
         <div class="btns">
           {% if u.has_update and not auto_update %}
           <button class="btn btn-primary" data-action="update"
@@ -2002,13 +2236,40 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
                   data-container="{{ u.container }}" data-tag="{{ u.available_tag }}"
                   title="Hide this update">&#x2715; Dismiss</button>
           {% endif %}
+          {% if u.sync_tag %}
+          <button class="btn btn-ghost btn-sm" data-action="sync-config"
+                  data-container="{{ u.container }}" data-tag="{{ u.sync_tag }}"
+                  title="Edit the config file to match the running version. The container is not touched.">
+            &#x2935; Set config to {{ u.sync_tag }}
+          </button>
+          {% endif %}
           {% if u.changelog %}
           <a class="btn btn-ghost" href="{{ u.changelog }}" target="_blank" rel="noopener">&#x1F4DD; Changelog</a>
           {% endif %}
         </div>
-        {% if u.checked_at %}
-        <div class="checked-at">Last checked: {{ u.checked_at[:16]|replace("T"," ") }}</div>
+
+        {% if u.major_tag %}
+        <div class="major-bar" style="margin-top:12px">
+          <div class="major-txt">
+            <span class="major-lbl">Major release</span>
+            <span class="val major">{{ u.major_tag }}</span>
+          </div>
+          <div class="major-note">Not applied automatically. Read the changelog and back up data before upgrading. Currently on {{ u.running_tag }}.</div>
+          <div class="btns">
+            <button class="btn btn-major btn-sm" data-action="major-update"
+                    data-container="{{ u.container }}" data-tag="{{ u.major_tag }}">
+              &#x2B06; Update to {{ u.major_tag }}
+            </button>
+            <button class="btn btn-dismiss btn-sm" data-action="dismiss"
+                    data-container="{{ u.container }}" data-tag="{{ u.major_tag }}"
+                    title="Hide this release">&#x2715; Dismiss</button>
+          </div>
+        </div>
         {% endif %}
+
+        <div class="checked-at">
+          {% if u.last_success %}Last checked: {{ u.last_success[:16]|replace("T", " ") }}{% else %}Not checked yet{% endif %}
+        </div>
       </div>
     </div>
     {% endfor %}
@@ -2071,7 +2332,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
       </div>
       <div class="setting-row">
         <span class="setting-lbl">Auto-update</span>
-        <span class="setting-desc">Apply updates without confirmation</span>
+        <span class="setting-desc">Apply same-major updates without confirmation. Major releases are never auto-applied.</span>
         <div class="toggle-wrap">
           <label class="toggle"><input type="checkbox" id="cfg-autoupdate"><span class="toggle-slider"></span></label>
           <span class="toggle-label" id="cfg-autoupdate-lbl">Off</span>
@@ -2244,12 +2505,29 @@ async function runJob(endpoint, body, title){
 function doUpdate(container, tag){
   return runJob('/api/update', {container, tag}, `Updating ${container} \u2192 ${tag}`);
 }
+function majorUpdate(container, tag){
+  const msg = `Upgrade ${container} to ${tag}?\n\n` +
+    `This is a MAJOR version change and may migrate your data.\n\n` +
+    `• Read the changelog first\n` +
+    `• Back up the container's config volume\n` +
+    `• The previous container is kept until the new one passes its health check. ` +
+    `A rollback restores the image, not your data.`;
+  if(confirm(msg)) return doUpdate(container, tag);
+}
 function rollbackTo(container, tag){
   if(!confirm(`Restore ${container} to ${tag}?`)) return;
   return runJob('/api/rollback', {container, tag}, `Restoring ${container} \u2192 ${tag}`);
 }
+async function syncConfig(container, tag){
+  if(!confirm(`Set ${container}'s config to ${tag}, the version it is already running?\n\nOnly the config file (.env or compose) is edited. The container is not restarted.`)) return;
+  try {
+    const d = await (await fetch('/api/sync-config', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({container})})).json();
+    if(!d.success){ alert('Sync failed: ' + (d.error || 'unknown error')); return; }
+    location.reload();
+  } catch(e){ alert('Sync failed: ' + e.message); }
+}
 async function dismissUpdate(container, tag){
-  if(!confirm(`Dismiss update to ${tag} for ${container}?\n\nIt won't appear again until a newer version is found.`)) return;
+  if(!confirm(`Dismiss ${tag} for ${container}?\n\nIt won't appear again. Newer releases will still show up.`)) return;
   try {
     await fetch('/api/dismiss', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({container, tag})});
     location.reload();
@@ -2260,9 +2538,13 @@ document.addEventListener('click', e => {
   const btn = e.target.closest('[data-action]');
   if(!btn) return;
   const {container, tag} = btn.dataset;
-  if(btn.dataset.action === 'update') doUpdate(container, tag);
-  else if(btn.dataset.action === 'rollback') rollbackTo(container, tag);
-  else if(btn.dataset.action === 'dismiss') dismissUpdate(container, tag);
+  switch(btn.dataset.action){
+    case 'update':       doUpdate(container, tag); break;
+    case 'major-update': majorUpdate(container, tag); break;
+    case 'rollback':     rollbackTo(container, tag); break;
+    case 'dismiss':      dismissUpdate(container, tag); break;
+    case 'sync-config':  syncConfig(container, tag); break;
+  }
 });
 
 let _lastLogCount = 0;
@@ -2485,6 +2767,13 @@ def api_rollback():
     if target is not None and not TAG_RE.match(target):
         return jsonify({"success": False, "error": "Invalid tag"}), 400
     return jsonify({"job_id": _start_job(rollback_service, container, target)})
+
+
+@app.route("/api/sync-config", methods=["POST"])
+def api_sync_config():
+    data = request.get_json(silent=True) or {}
+    result = sync_config_to_running(data.get("container"))
+    return jsonify(result), (200 if result.get("success") else 400)
 
 
 @app.route("/api/check", methods=["POST"])

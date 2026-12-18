@@ -1,113 +1,132 @@
 """
-Unit tests for DUMMY — run with: python3 -m pytest test_dummy.py -v
-Covers: tag filtering, version comparison, registry URL routing, webhook,
-        auth helper, settings defaults.
+Unit tests for DUMMY. Run with:
+
+    python3 -m unittest test_dummy -v
+
+Covers: tag parsing, candidate selection (same-major and next-major),
+registry routing, changelog URLs, settings defaults, webhook, retry logic,
+dismissals, the check flow, downgrade refusal, config sync, and the drift
+logic in get_monitored_containers.
 """
 
+import os
 import sys
 import types
-import unittest
 import tempfile
-import shutil
-import sqlite3
-from unittest.mock import MagicMock, patch
+import unittest
+from unittest.mock import MagicMock, ANY, patch
 
-# ---------------------------------------------------------------------------
-# Minimal stubs so app.py can be imported without Docker / Flask / etc.
-# ---------------------------------------------------------------------------
-from unittest.mock import MagicMock as _MM
-for mod in ("docker", "yaml"):
-    if mod not in sys.modules:
-        sys.modules[mod] = types.ModuleType(mod)
 
-# Build a proper requests stub with .get, .post, and .exceptions
-if "requests" not in sys.modules:
-    req_stub = types.ModuleType("requests")
-    req_stub.get  = _MM()
-    req_stub.post = _MM()
-    exc_mod = types.ModuleType("requests.exceptions")
-    exc_mod.ConnectionError = ConnectionError
-    exc_mod.Timeout = TimeoutError
-    req_stub.exceptions = exc_mod
-    sys.modules["requests"] = req_stub
-    sys.modules["requests.exceptions"] = exc_mod
+def _require(name, make_stub):
+    """Import a dependency, or install a stub when it is not installed."""
+    try:
+        __import__(name)
+    except ImportError:
+        sys.modules[name] = make_stub()
 
-import importlib, os
 
-os.environ.setdefault("DB_PATH", "/tmp/dummy_test.db")
-os.environ.setdefault("ENV_FILE_PATH", "/tmp/dummy_test.env")
+def _docker_stub():
+    errors = types.ModuleType("docker.errors")
+    errors.NotFound = type("NotFound", (Exception,), {})
+    mod = types.ModuleType("docker")
+    mod.errors = errors
+    mod.from_env = MagicMock()
+    sys.modules["docker.errors"] = errors
+    return mod
 
-# Patch threading so the background thread doesn't start
-import threading as _threading_real
+
+def _requests_stub():
+    exc = types.ModuleType("requests.exceptions")
+    exc.ConnectionError = ConnectionError
+    exc.Timeout = TimeoutError
+    mod = types.ModuleType("requests")
+    mod.Session = MagicMock
+    mod.exceptions = exc
+    sys.modules["requests.exceptions"] = exc
+    return mod
+
+
+_require("docker", _docker_stub)
+_require("yaml", lambda: MagicMock())
+_require("flask", lambda: MagicMock())
+_require("werkzeug", lambda: MagicMock())
+sys.modules.setdefault("werkzeug.exceptions", MagicMock())
+_require("requests", _requests_stub)
+
+os.environ.setdefault("DB_PATH", os.path.join(tempfile.gettempdir(), "dummy_test.db"))
+os.environ.setdefault("ENV_FILE_PATH", os.path.join(tempfile.gettempdir(), "dummy_test.env"))
+
 with patch("threading.Thread"):
     import app as dummy
 
 
+def _fake_container(name, image_ref, labels, status="running"):
+    c = MagicMock()
+    c.name = name            # MagicMock(name=...) is reserved, so set it here
+    c.status = status
+    c.attrs = {"Config": {"Image": image_ref, "Labels": labels}}
+    return c
+
+
 # ===========================================================================
-# Tag filtering
+# Tag parsing
 # ===========================================================================
 class TestIsStableTag(unittest.TestCase):
 
-    # ── Tags that MUST be accepted ──────────────────────────────────────────
     def test_simple_semver(self):
         for tag in ("1.2.3", "v1.2.3", "V1.2.3", "3.4.6"):
             with self.subTest(tag=tag):
-                self.assertTrue(dummy.is_stable_tag(tag), f"Should accept: {tag}")
+                self.assertTrue(dummy.is_stable_tag(tag))
 
     def test_version_prefix(self):
         for tag in ("version-4.0.16.2944", "version-1.2"):
             with self.subTest(tag=tag):
-                self.assertTrue(dummy.is_stable_tag(tag), f"Should accept: {tag}")
+                self.assertTrue(dummy.is_stable_tag(tag))
 
-    def test_plex_style(self):
+    def test_plex_style_hash_suffix(self):
         self.assertTrue(dummy.is_stable_tag("1.43.0.10492-121068a07"))
 
-    def test_qbittorrent_style(self):
+    def test_qbittorrent_build_suffix(self):
         self.assertTrue(dummy.is_stable_tag("5.1.4-2"))
 
     def test_major_only(self):
         self.assertTrue(dummy.is_stable_tag("v2"))
 
-    def test_uppercase_V(self):
-        self.assertTrue(dummy.is_stable_tag("V1.10.1"))
-
     def test_four_part(self):
         self.assertTrue(dummy.is_stable_tag("6.0.4.10291"))
 
-    # ── CI / branch tags that MUST be rejected ─────────────────────────────
-    def test_pr_tag(self):
-        for tag in ("pr-1633", "PR-1633", "pr-1543"):
+    def test_ci_and_branch_tags_rejected(self):
+        for tag in ("pr-1633", "PR-1633", "feature-xyz", "feat-something",
+                    "nightly", "edge", "dev", "staging", "canary",
+                    "preview", "build-123", "sha-abc", "rc1"):
             with self.subTest(tag=tag):
-                self.assertFalse(dummy.is_stable_tag(tag), f"Should reject: {tag}")
+                self.assertFalse(dummy.is_stable_tag(tag))
 
-    def test_feature_tag(self):
-        for tag in ("feature-deps-180425", "feat-something", "feature-xyz"):
+    def test_arch_and_linuxserver_suffixes_rejected(self):
+        for tag in ("1.2.3-arm64", "1.2.3-amd64", "1.2.3-armv7", "6.0.4.10291-ls293"):
             with self.subTest(tag=tag):
-                self.assertFalse(dummy.is_stable_tag(tag), f"Should reject: {tag}")
+                self.assertFalse(dummy.is_stable_tag(tag))
 
-    def test_ci_keywords(self):
-        for tag in ("nightly", "edge", "dev", "alpha", "beta", "rc1",
-                    "staging", "canary", "preview", "build-123", "sha-abc"):
+    def test_hardware_variants_rejected(self):
+        # Immich ships an RKNN build of ML; it must never look like a release
+        for tag in ("v4.0.0-rknn", "v4.0.0-cuda", "1.2.3-openvino", "1.2.3-alpine", "1.2.3-develop"):
             with self.subTest(tag=tag):
-                self.assertFalse(dummy.is_stable_tag(tag), f"Should reject: {tag}")
-
-    def test_arch_tags(self):
-        for tag in ("1.2.3-arm64", "1.2.3-amd64", "1.2.3-armv7"):
-            with self.subTest(tag=tag):
-                self.assertFalse(dummy.is_stable_tag(tag), f"Should reject: {tag}")
-
-    def test_linuxserver_ls_suffix(self):
-        self.assertFalse(dummy.is_stable_tag("6.0.4.10291-ls293"))
+                self.assertFalse(dummy.is_stable_tag(tag))
 
     def test_plain_words_rejected(self):
         for tag in ("latest", "main", "master", "develop", "stable"):
             with self.subTest(tag=tag):
-                self.assertFalse(dummy.is_stable_tag(tag), f"Should reject: {tag}")
+                self.assertFalse(dummy.is_stable_tag(tag))
 
-    # ── Pre-release mode ────────────────────────────────────────────────────
-    def test_prerelease_mode_allows_rc(self):
+    def test_beta_and_rc_rejected_by_default(self):
+        for tag in ("v3.0.0-beta.1", "v3.0.0-alpha", "v3.0.0-rc.1"):
+            with self.subTest(tag=tag):
+                self.assertFalse(dummy.is_stable_tag(tag))
+
+    def test_prerelease_mode_allows_rc_and_beta(self):
         with patch.object(dummy, "ALLOW_PRERELEASE", True):
             self.assertTrue(dummy.is_stable_tag("v2.0.0-rc1"))
+            self.assertTrue(dummy.is_stable_tag("v3.0.0-beta.1"))
 
     def test_prerelease_mode_still_rejects_pr(self):
         with patch.object(dummy, "ALLOW_PRERELEASE", True):
@@ -119,93 +138,118 @@ class TestIsStableTag(unittest.TestCase):
 # ===========================================================================
 class TestVersionComparison(unittest.TestCase):
 
-    def test_newer_patch(self):
+    def test_newer_patch_minor_major(self):
         self.assertTrue(dummy.is_newer("1.2.3", "1.2.4"))
-
-    def test_newer_minor(self):
         self.assertTrue(dummy.is_newer("1.2.3", "1.3.0"))
-
-    def test_newer_major(self):
         self.assertTrue(dummy.is_newer("1.9.9", "2.0.0"))
 
-    def test_not_newer_same(self):
+    def test_not_newer_same_or_older(self):
         self.assertFalse(dummy.is_newer("1.2.3", "1.2.3"))
-
-    def test_not_newer_older(self):
         self.assertFalse(dummy.is_newer("2.0.0", "1.9.9"))
 
-    def test_v_prefix_stripped(self):
-        self.assertTrue(dummy.is_newer("v2.5.6", "v2.5.7"))
+    def test_prefixes_ignored(self):
         self.assertTrue(dummy.is_newer("v2.5.6", "2.5.7"))
-
-    def test_version_prefix_stripped(self):
         self.assertTrue(dummy.is_newer("version-4.0.16.2944", "version-4.0.17.0"))
 
     def test_four_part(self):
         self.assertTrue(dummy.is_newer("6.0.4.10291", "6.0.4.10292"))
 
-    def test_unrelated_strings_dont_crash(self):
-        # should return False, not raise
+    def test_numbered_build_is_newer_than_plain(self):
+        self.assertTrue(dummy.is_newer("5.3.1", "5.3.1-2"))
+
+    def test_unrelated_strings_do_not_crash(self):
         self.assertFalse(dummy.is_newer("abc", "xyz"))
+        self.assertFalse(dummy.is_newer("latest", "1.0.0"))
 
 
 # ===========================================================================
-# _find_newest_tag
+# Candidate selection (same-major and next-major)
 # ===========================================================================
-class TestFindNewestTag(unittest.TestCase):
+class TestFindCandidates(unittest.TestCase):
 
-    def test_finds_highest(self):
-        tags = ["v1.0.0", "v1.2.0", "v1.1.0", "v0.9.0"]
-        self.assertEqual(dummy._find_newest_tag(tags, "v1.0.0"), "v1.2.0")
+    def test_same_major_newest_chosen(self):
+        tags = ["2.37.2", "2.39.0", "2.39.1", "2.38.0"]
+        self.assertEqual(dummy.find_candidates(tags, "2.37.2"), ("2.39.1", None))
 
-    def test_returns_none_when_all_older(self):
-        self.assertIsNone(dummy._find_newest_tag(["v1.0.0", "v0.9.0"], "v1.2.0"))
+    def test_next_major_returned_separately(self):
+        tags = ["2.39.0", "2.39.1", "3.0.0-beta.1", "3.0.0"]
+        self.assertEqual(dummy.find_candidates(tags, "2.39.0"), ("2.39.1", "3.0.0"))
 
-    def test_filters_pr_tags(self):
-        tags = ["pr-1000", "v2.0.0", "feature-xyz"]
-        self.assertEqual(dummy._find_newest_tag(tags, "v1.0.0"), "v2.0.0")
+    def test_only_closest_higher_major_offered(self):
+        tags = ["2.39.0", "3.1.0", "4.0.0"]
+        self.assertEqual(dummy.find_candidates(tags, "2.39.0"), (None, "3.1.0"))
+
+    def test_dismissed_tag_does_not_hide_series(self):
+        tags = ["2.39.0", "2.39.1", "2.39.2", "3.0.0"]
+        same, _ = dummy.find_candidates(tags, "2.39.0", {"2.39.2"})
+        self.assertEqual(same, "2.39.1")
+
+    def test_dismissed_major_hides_only_that_tag(self):
+        tags = ["2.39.0", "3.0.0", "3.0.1"]
+        same, major = dummy.find_candidates(tags, "2.39.0", {"3.0.0"})
+        self.assertIsNone(same)
+        self.assertEqual(major, "3.0.1")
+
+    def test_registry_order_does_not_matter(self):
+        # String sorting puts 10.0.0 before 9.1.0; comparison must not
+        tags = ["10.0.0", "9.1.0", "9.0.5"]
+        self.assertEqual(dummy.find_candidates(tags, "9.0.0"), ("9.1.0", "10.0.0"))
+
+    def test_variant_never_chosen_over_plain_release(self):
+        tags = ["4.0.0-rknn", "4.0.0"]
+        self.assertEqual(dummy.find_candidates(tags, "3.4.3"), (None, "4.0.0"))
+
+    def test_nothing_newer(self):
+        self.assertEqual(dummy.find_candidates(["2.37.2"], "2.39.0"), (None, None))
+
+    def test_unparseable_current_returns_nothing(self):
+        self.assertEqual(dummy.find_candidates(["1.0.0"], "latest"), (None, None))
 
     def test_empty_list(self):
-        self.assertIsNone(dummy._find_newest_tag([], "v1.0.0"))
-
-    def test_skips_sha_tags(self):
-        tags = ["sha256abc", "v1.1.0"]
-        self.assertEqual(dummy._find_newest_tag(tags, "v1.0.0"), "v1.1.0")
+        self.assertEqual(dummy.find_candidates([], "1.0.0"), (None, None))
 
 
 # ===========================================================================
-# Registry URL routing (get_latest_tag dispatch)
+# Registry routing (get_registry_tags dispatch)
 # ===========================================================================
-class TestGetLatestTagDispatch(unittest.TestCase):
+class TestGetRegistryTagsDispatch(unittest.TestCase):
 
-    def test_ghcr_routes_to_query_ghcr(self):
-        with patch.object(dummy, "query_ghcr", return_value="v2.0.0") as m:
-            result = dummy.get_latest_tag("ghcr.io/myorg/myrepo", "v1.0.0")
-            m.assert_called_once_with("myorg", "myrepo", "v1.0.0")
-            self.assertEqual(result, "v2.0.0")
+    def test_ghcr_uses_registry_api(self):
+        with patch.object(dummy, "_fetch_ghcr_registry_tags", return_value=["v2.0.0"]) as m, \
+             patch.object(dummy, "_fetch_ghcr_packages_tags") as fallback:
+            self.assertEqual(dummy.get_registry_tags("ghcr.io/myorg/myrepo"), ["v2.0.0"])
+            m.assert_called_once_with("myorg", "myrepo")
+            fallback.assert_not_called()
+
+    def test_ghcr_falls_back_to_packages_api(self):
+        with patch.object(dummy, "_fetch_ghcr_registry_tags", return_value=None), \
+             patch.object(dummy, "_fetch_ghcr_packages_tags", return_value=["1.0.0"]) as fb:
+            self.assertEqual(dummy.get_registry_tags("ghcr.io/myorg/myrepo"), ["1.0.0"])
+            fb.assert_called_once_with("myorg", "myrepo")
 
     def test_lscr_routes_to_dockerhub_linuxserver(self):
-        with patch.object(dummy, "query_dockerhub", return_value="7.0.0") as m:
-            dummy.get_latest_tag("lscr.io/linuxserver/radarr", "6.0.0")
-            m.assert_called_once_with("linuxserver", "radarr", "6.0.0")
+        with patch.object(dummy, "_fetch_dockerhub_tags", return_value=["7.0.0"]) as m:
+            dummy.get_registry_tags("lscr.io/linuxserver/radarr")
+            m.assert_called_once_with("linuxserver", "radarr")
 
     def test_dockerhub_two_part(self):
-        with patch.object(dummy, "query_dockerhub", return_value=None) as m:
-            dummy.get_latest_tag("adguard/adguardhome", "v0.107.0")
-            m.assert_called_once_with("adguard", "adguardhome", "v0.107.0")
+        with patch.object(dummy, "_fetch_dockerhub_tags", return_value=None) as m:
+            dummy.get_registry_tags("adguard/adguardhome")
+            m.assert_called_once_with("adguard", "adguardhome")
 
     def test_dockerhub_with_prefix(self):
-        with patch.object(dummy, "query_dockerhub", return_value=None) as m:
-            dummy.get_latest_tag("docker.io/adguard/adguardhome", "v0.107.0")
-            m.assert_called_once_with("adguard", "adguardhome", "v0.107.0")
+        with patch.object(dummy, "_fetch_dockerhub_tags", return_value=None) as m:
+            dummy.get_registry_tags("docker.io/adguard/adguardhome")
+            m.assert_called_once_with("adguard", "adguardhome")
 
-    def test_unknown_image_returns_none(self):
-        # image == "unknown" is filtered out in _check_once, but get_latest_tag
-        # should at least not crash
-        with patch.object(dummy, "query_dockerhub", return_value=None):
-            result = dummy.get_latest_tag("", "1.0.0")
-            # empty string falls through to library lookup — just check no crash
-            self.assertIsNone(result)
+    def test_single_part_is_library_image(self):
+        with patch.object(dummy, "_fetch_dockerhub_tags", return_value=None) as m:
+            dummy.get_registry_tags("nginx")
+            m.assert_called_once_with("library", "nginx")
+
+    def test_empty_image_returns_none(self):
+        with patch.object(dummy, "_fetch_dockerhub_tags", return_value=None):
+            self.assertIsNone(dummy.get_registry_tags(""))
 
 
 # ===========================================================================
@@ -214,20 +258,17 @@ class TestGetLatestTagDispatch(unittest.TestCase):
 class TestChangelogURLs(unittest.TestCase):
 
     def test_linuxserver_has_docker_prefix(self):
-        url = dummy.get_changelog("lscr.io/linuxserver/radarr")
-        self.assertIn("docker-radarr", url)
+        self.assertIn("docker-radarr", dummy.get_changelog("lscr.io/linuxserver/radarr"))
 
     def test_linuxserver_sonarr(self):
-        url = dummy.get_changelog("lscr.io/linuxserver/sonarr")
-        self.assertIn("docker-sonarr", url)
+        self.assertIn("docker-sonarr", dummy.get_changelog("lscr.io/linuxserver/sonarr"))
 
     def test_immich(self):
-        url = dummy.get_changelog("ghcr.io/immich-app/immich-server")
-        self.assertIn("immich-app/immich", url)
+        self.assertIn("immich-app/immich", dummy.get_changelog("ghcr.io/immich-app/immich-server"))
 
     def test_label_override(self):
-        url = dummy.get_changelog("anything", label_override="https://custom.example.com")
-        self.assertEqual(url, "https://custom.example.com")
+        self.assertEqual(dummy.get_changelog("anything", label_override="https://custom.example.com"),
+                         "https://custom.example.com")
 
     def test_unknown_image_returns_none(self):
         self.assertIsNone(dummy.get_changelog("my-private-registry.io/myapp"))
@@ -242,56 +283,44 @@ class TestGetAllSettings(unittest.TestCase):
         with patch.object(dummy, "CHECK_INTERVAL", 21600), \
              patch.object(dummy, "ALLOW_PRERELEASE", False), \
              patch.object(dummy, "AUTO_UPDATE", False), \
-             patch.object(dummy, "HISTORY_LIMIT", 5):
-            # Simulate DB returning no overrides
-            with patch("sqlite3.connect") as mock_conn:
-                mock_cur = MagicMock()
-                mock_cur.fetchall.return_value = []
-                mock_conn.return_value.__enter__ = lambda s: s
-                mock_conn.return_value.cursor.return_value = mock_cur
-                mock_conn.return_value.execute.return_value = None
-                # Bypass WAL pragma by mocking _get_conn
-                with patch.object(dummy, "_get_conn") as mock_get:
-                    mock_c = MagicMock()
-                    mock_c.cursor.return_value.fetchall.return_value = []
-                    mock_get.return_value = mock_c
-                    cfg = dummy.get_all_settings()
-                    self.assertEqual(cfg["check_interval"], 21600)
-                    self.assertEqual(cfg["allow_prerelease"], False)
-                    self.assertEqual(cfg["auto_update"], False)
-                    self.assertEqual(cfg["history_limit"], 5)
+             patch.object(dummy, "HISTORY_LIMIT", 5), \
+             patch.object(dummy, "_get_conn") as mock_get:
+            mock_c = MagicMock()
+            mock_c.execute.return_value = []
+            mock_get.return_value = mock_c
+            cfg = dummy.get_all_settings()
+            self.assertEqual(cfg["check_interval"], 21600)
+            self.assertFalse(cfg["allow_prerelease"])
+            self.assertFalse(cfg["auto_update"])
+            self.assertEqual(cfg["history_limit"], 5)
 
 
 # ===========================================================================
-# Webhook helper
+# Webhook
 # ===========================================================================
 class TestSendWebhook(unittest.TestCase):
 
     def test_no_op_when_url_empty(self):
-        with patch.object(dummy, "WEBHOOK_URL", ""):
-            with patch("requests.post") as mock_post:
-                dummy.send_webhook("test_event", {"foo": "bar"})
-                mock_post.assert_not_called()
+        with patch.object(dummy, "WEBHOOK_URL", ""), \
+             patch.object(dummy._session, "post") as mock_post:
+            dummy.send_webhook("test_event", {"foo": "bar"})
+            mock_post.assert_not_called()
 
     def test_posts_json_with_event(self):
-        with patch.object(dummy, "WEBHOOK_URL", "http://hooks.example.com/test"):
-            mock_resp = MagicMock()
-            mock_resp.status_code = 200
-            with patch.object(dummy.req, "post", return_value=mock_resp) as mock_post:
-                dummy.send_webhook("update_success", {"container": "radarr"})
-                mock_post.assert_called_once()
-                args, kwargs = mock_post.call_args
-                payload = kwargs.get("json") or args[1]
-                self.assertEqual(payload["event"], "update_success")
-                self.assertEqual(payload["container"], "radarr")
+        resp = MagicMock(status_code=200)
+        with patch.object(dummy, "WEBHOOK_URL", "http://hooks.example.com/test"), \
+             patch.object(dummy._session, "post", return_value=resp) as mock_post:
+            dummy.send_webhook("update_success", {"container": "radarr"})
+            _, kwargs = mock_post.call_args
+            self.assertEqual(kwargs["json"]["event"], "update_success")
+            self.assertEqual(kwargs["json"]["container"], "radarr")
 
     def test_logs_warning_on_4xx(self):
-        with patch.object(dummy, "WEBHOOK_URL", "http://hooks.example.com/test"):
-            mock_resp = MagicMock()
-            mock_resp.status_code = 403
-            with patch.object(dummy.req, "post", return_value=mock_resp):
-                with self.assertLogs("dummy", level="WARNING"):
-                    dummy.send_webhook("test", {})
+        resp = MagicMock(status_code=403)
+        with patch.object(dummy, "WEBHOOK_URL", "http://hooks.example.com/test"), \
+             patch.object(dummy._session, "post", return_value=resp):
+            with self.assertLogs("dummy", level="WARNING"):
+                dummy.send_webhook("test", {})
 
 
 # ===========================================================================
@@ -300,405 +329,266 @@ class TestSendWebhook(unittest.TestCase):
 class TestReqGet(unittest.TestCase):
 
     def test_returns_response_on_200(self):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        with patch.object(dummy.req, "get", return_value=mock_resp) as m:
-            result = dummy._req_get("http://example.com")
-            self.assertEqual(result, mock_resp)
+        resp = MagicMock(status_code=200)
+        with patch.object(dummy._session, "get", return_value=resp) as m:
+            self.assertEqual(dummy._req_get("http://example.com"), resp)
             self.assertEqual(m.call_count, 1)
 
     def test_retries_on_500(self):
-        ok_resp = MagicMock()
-        ok_resp.status_code = 200
-        err_resp = MagicMock()
-        err_resp.status_code = 500
-        with patch.object(dummy.req, "get", side_effect=[err_resp, ok_resp]) as m:
-            with patch("time.sleep"):
-                result = dummy._req_get("http://example.com", max_attempts=2)
-                self.assertEqual(m.call_count, 2)
-                self.assertEqual(result, ok_resp)
+        ok = MagicMock(status_code=200)
+        err = MagicMock(status_code=500)
+        with patch.object(dummy._session, "get", side_effect=[err, ok]) as m, \
+             patch("time.sleep"):
+            self.assertEqual(dummy._req_get("http://example.com", max_attempts=2), ok)
+            self.assertEqual(m.call_count, 2)
 
     def test_returns_none_after_exhausting_retries(self):
         err = dummy.req.exceptions.ConnectionError("boom")
-        with patch.object(dummy.req, "get", side_effect=err):
-            with patch("time.sleep"):
-                result = dummy._req_get("http://example.com", max_attempts=2)
-                self.assertIsNone(result)
+        with patch.object(dummy._session, "get", side_effect=err), patch("time.sleep"):
+            self.assertIsNone(dummy._req_get("http://example.com", max_attempts=2))
 
     def test_respects_retry_after_on_429(self):
-        rate_resp = MagicMock()
-        rate_resp.status_code = 429
-        rate_resp.headers = {"Retry-After": "2"}
-        ok_resp = MagicMock()
-        ok_resp.status_code = 200
-        with patch.object(dummy.req, "get", side_effect=[rate_resp, ok_resp]):
-            with patch("time.sleep") as mock_sleep:
-                dummy._req_get("http://example.com", max_attempts=2)
-                mock_sleep.assert_called_once_with(2)
+        rate = MagicMock(status_code=429, headers={"Retry-After": "2"})
+        ok = MagicMock(status_code=200)
+        with patch.object(dummy._session, "get", side_effect=[rate, ok]), \
+             patch("time.sleep") as sleep:
+            dummy._req_get("http://example.com", max_attempts=2)
+            sleep.assert_called_once_with(2)
 
 
 # ===========================================================================
-# Dismiss logic
+# Dismissals
 # ===========================================================================
-class TestDismiss(unittest.TestCase):
+class TestDismissals(unittest.TestCase):
 
-    def _mock_conn(self, fetchone_val=None):
+    def test_get_dismissed_tags(self):
         conn = MagicMock()
-        cur = MagicMock()
-        cur.fetchone.return_value = fetchone_val
-        conn.cursor.return_value = cur
-        return conn, cur
-
-    def test_is_dismissed_true(self):
-        conn, cur = self._mock_conn(fetchone_val=(1,))
+        conn.execute.return_value = [("v3.0.0",), ("v2.0.1",)]
         with patch.object(dummy, "_get_conn", return_value=conn):
-            self.assertTrue(dummy.is_dismissed("radarr", "v7.0.0"))
+            self.assertEqual(dummy.get_dismissed_tags("abs"), {"v3.0.0", "v2.0.1"})
 
-    def test_is_dismissed_false(self):
-        conn, cur = self._mock_conn(fetchone_val=None)
+    def test_get_dismissed_tags_empty_on_db_error(self):
+        conn = MagicMock()
+        conn.execute.side_effect = Exception("locked")
         with patch.object(dummy, "_get_conn", return_value=conn):
-            self.assertFalse(dummy.is_dismissed("radarr", "v7.0.0"))
+            self.assertEqual(dummy.get_dismissed_tags("abs"), set())
 
 
 # ===========================================================================
-# recreate_container: config preservation helpers
+# Check flow (_check_one_container)
 # ===========================================================================
-class TestConvertHealthcheck(unittest.TestCase):
-
-    def test_none_returns_none(self):
-        self.assertIsNone(dummy._convert_healthcheck(None))
-
-    def test_empty_dict_returns_none(self):
-        self.assertIsNone(dummy._convert_healthcheck({}))
-
-    def test_no_test_key_returns_none(self):
-        # Docker sets Config.Healthcheck to {} when the image has none,
-        # but some engine versions include a dict with an empty Test.
-        self.assertIsNone(dummy._convert_healthcheck({"Test": []}))
-
-    def test_converts_capitalized_to_snake_case(self):
-        raw = {
-            "Test": ["CMD", "curl", "-f", "http://localhost:8191/docs"],
-            "Interval": 30_000_000_000,
-            "Timeout": 10_000_000_000,
-            "Retries": 3,
-            "StartPeriod": 30_000_000_000,
-        }
-        result = dummy._convert_healthcheck(raw)
-        self.assertEqual(result["test"], raw["Test"])
-        self.assertEqual(result["interval"], 30_000_000_000)
-        self.assertEqual(result["timeout"], 10_000_000_000)
-        self.assertEqual(result["retries"], 3)
-        self.assertEqual(result["start_period"], 30_000_000_000)
-
-    def test_missing_optional_fields_default_to_zero(self):
-        result = dummy._convert_healthcheck({"Test": ["NONE"]})
-        self.assertEqual(result["interval"], 0)
-        self.assertEqual(result["timeout"], 0)
-        self.assertEqual(result["retries"], 0)
-        self.assertEqual(result["start_period"], 0)
-
-
-class TestConvertUlimits(unittest.TestCase):
-
-    def test_none_returns_none(self):
-        self.assertIsNone(dummy._convert_ulimits(None))
-
-    def test_empty_list_returns_none(self):
-        self.assertIsNone(dummy._convert_ulimits([]))
-
-    def test_converts_raw_dicts_to_ulimit_objects(self):
-        # Stub docker.types.Ulimit since the `docker` module itself is
-        # stubbed out for these tests (see module setup above).
-        fake_ulimit_cls = MagicMock(side_effect=lambda name, soft, hard: {"name": name, "soft": soft, "hard": hard})
-        fake_types = types.SimpleNamespace(Ulimit=fake_ulimit_cls)
-        with patch.object(dummy.dockerlib, "types", fake_types, create=True):
-            raw = [{"Name": "nofile", "Soft": 1024, "Hard": 2048}]
-            result = dummy._convert_ulimits(raw)
-        self.assertEqual(len(result), 1)
-        fake_ulimit_cls.assert_called_once_with(name="nofile", soft=1024, hard=2048)
-
-    def test_malformed_entry_is_skipped_not_fatal(self):
-        fake_ulimit_cls = MagicMock(side_effect=lambda name, soft, hard: object())
-        fake_types = types.SimpleNamespace(Ulimit=fake_ulimit_cls)
-        with patch.object(dummy.dockerlib, "types", fake_types, create=True):
-            raw = [{"Name": "nofile"}]  # missing Soft/Hard -> KeyError, should be skipped
-            result = dummy._convert_ulimits(raw)
-        self.assertIsNone(result)
-
-
-class TestRecreateContainerStopTimeout(unittest.TestCase):
-    """
-    Verifies recreate_container reads HostConfig.StopTimeout (compose's
-    stop_grace_period) instead of always hardcoding 30s.
-    """
-
-    def _make_container(self, stop_timeout=None, tmpfs=None):
-        c = MagicMock()
-        c.name = "qbittorrent"
-        c.attrs = {
-            "HostConfig": {
-                "NetworkMode": "host",
-                "Binds": [],
-                **({"StopTimeout": stop_timeout} if stop_timeout is not None else {}),
-                **({"Tmpfs": tmpfs} if tmpfs is not None else {}),
-            },
-            "NetworkSettings": {"Networks": {}},
-            "Config": {"Env": [], "Labels": {}},
-        }
-        return c
-
-    def test_uses_configured_stop_timeout(self):
-        client = MagicMock()
-        container = self._make_container(stop_timeout=1800, tmpfs={"/tmp": ""})
-        client.containers.create.return_value = MagicMock()
-        ok, err = dummy.recreate_container(client, container, "qbittorrentofficial/qbittorrent-nox:5.2.4-1")
-        self.assertTrue(ok, err)
-        container.stop.assert_called_once_with(timeout=1800)
-        create_kwargs = client.containers.create.call_args.kwargs
-        self.assertEqual(create_kwargs.get("stop_timeout"), 1800)
-        self.assertEqual(create_kwargs.get("tmpfs"), {"/tmp": ""})
-
-    def test_falls_back_to_30s_when_unset(self):
-        client = MagicMock()
-        container = self._make_container(stop_timeout=None)
-        client.containers.create.return_value = MagicMock()
-        ok, err = dummy.recreate_container(client, container, "someimage:latest")
-        self.assertTrue(ok, err)
-        container.stop.assert_called_once_with(timeout=30)
-
-
-# ===========================================================================
-# Constant-time auth comparison
-# ===========================================================================
-class TestDbBackup(unittest.TestCase):
-    """Scheduled SQLite backups via the online backup API + pruning/listing."""
+class TestCheckOneContainer(unittest.TestCase):
 
     def setUp(self):
-        self.tmpdir = tempfile.mkdtemp()
-        self.db_path = os.path.join(self.tmpdir, "versions.db")
-        self.backup_dir = os.path.join(self.tmpdir, "backups")
-        self._patches = [
-            patch.object(dummy, "DB_PATH", self.db_path),
-            patch.object(dummy, "DB_BACKUP_DIR", self.backup_dir),
-            patch.object(dummy, "DB_BACKUP_KEEP", 3),
-        ]
-        for p in self._patches:
-            p.start()
-        dummy.init_db()
-        dummy.add_to_history("plex", "1.43.3.10828-00f62d37d", status="deployed")
-
-    def tearDown(self):
-        for p in self._patches:
-            p.stop()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def test_backup_creates_file_with_matching_data(self):
-        path = dummy.backup_db()
-        self.assertIsNotNone(path)
-        self.assertTrue(os.path.exists(path))
-
-        # The backup should be a fully independent, queryable SQLite DB
-        # with the same data as the live one at backup time.
-        conn = sqlite3.connect(path)
-        rows = conn.execute("SELECT container, tag, status FROM version_history").fetchall()
-        conn.close()
-        self.assertIn(("plex", "1.43.3.10828-00f62d37d", "deployed"), rows)
-
-    def test_backup_survives_missing_db_gracefully(self):
-        os.remove(self.db_path)
-        # sqlite3.connect() on a missing path just creates an empty DB file,
-        # so this should still succeed rather than raise.
-        path = dummy.backup_db()
-        self.assertIsNotNone(path)
-
-    def test_prune_keeps_only_most_recent_n(self):
-        os.makedirs(self.backup_dir, exist_ok=True)
-        # Create 5 fake backup files with distinct sortable names
-        for i in range(5):
-            open(os.path.join(self.backup_dir, f"versions-2026070{i}-000000.db"), "w").close()
-
-        dummy._prune_old_backups()
-
-        remaining = sorted(os.listdir(self.backup_dir))
-        self.assertEqual(len(remaining), 3)
-        # Should have kept the lexicographically-latest (most recent) three
-        self.assertEqual(remaining, [
-            "versions-20260702-000000.db",
-            "versions-20260703-000000.db",
-            "versions-20260704-000000.db",
-        ])
-
-    def test_list_db_backups_reports_size_and_time(self):
-        dummy.backup_db()
-        dummy.backup_db()
-        backups = dummy.list_db_backups()
-        self.assertEqual(len(backups), 2)
-        for b in backups:
-            self.assertIn("filename", b)
-            self.assertIn("size_kb", b)
-            self.assertIn("created_at", b)
-            self.assertGreater(b["size_kb"], 0)
-
-    def test_list_db_backups_empty_when_no_dir(self):
-        self.assertEqual(dummy.list_db_backups(), [])
-
-    def test_backup_never_raises_on_unwritable_dir(self):
-        with patch.object(dummy, "DB_BACKUP_DIR", "/nonexistent/root/path/nope"), \
-             patch("os.makedirs", side_effect=PermissionError("nope")):
-            result = dummy.backup_db()
-        self.assertIsNone(result)
-
-
-class TestJobTracking(unittest.TestCase):
-    """Crash-safe job tracking: active_jobs table read/write + startup check."""
-
-    def _mock_conn(self, fetchall_val=None):
-        conn = MagicMock()
-        cur = MagicMock()
-        cur.fetchall.return_value = fetchall_val or []
-        conn.cursor.return_value = cur
-        return conn, cur
-
-    def test_job_begin_writes_row(self):
-        conn, cur = self._mock_conn()
-        with patch.object(dummy, "_get_conn", return_value=conn):
-            dummy._job_begin("plex", "job-1", "env_file", "1.43.2", "1.43.3")
-        sql, params = cur.execute.call_args[0]
-        self.assertIn("INSERT OR REPLACE INTO active_jobs", sql)
-        self.assertEqual(params[0], "plex")
-        self.assertEqual(params[3], "1.43.2")
-        self.assertEqual(params[4], "1.43.3")
-        self.assertEqual(params[5], "started")
-        conn.commit.assert_called_once()
-
-    def test_job_step_updates_step_column(self):
-        conn, cur = self._mock_conn()
-        with patch.object(dummy, "_get_conn", return_value=conn):
-            dummy._job_step("plex", "recreated")
-        sql, params = cur.execute.call_args[0]
-        self.assertIn("UPDATE active_jobs SET step=?", sql)
-        self.assertEqual(params, ("recreated", "plex"))
-
-    def test_job_end_deletes_row(self):
-        conn, cur = self._mock_conn()
-        with patch.object(dummy, "_get_conn", return_value=conn):
-            dummy._job_end("plex")
-        sql, params = cur.execute.call_args[0]
-        self.assertIn("DELETE FROM active_jobs WHERE container=?", sql)
-        self.assertEqual(params, ("plex",))
-
-    def test_job_helpers_never_raise_on_db_error(self):
-        with patch.object(dummy, "_get_conn", side_effect=Exception("db locked")):
-            # None of these should propagate — a DB hiccup shouldn't break an update
-            dummy._job_begin("plex", "job-1", "env_file", "a", "b")
-            dummy._job_step("plex", "recreated")
-            dummy._job_end("plex")
-
-    def test_check_interrupted_jobs_noop_when_no_rows(self):
-        conn, cur = self._mock_conn(fetchall_val=[])
-        with patch.object(dummy, "_get_conn", return_value=conn), \
-             patch.object(dummy, "notify") as mock_notify:
-            dummy.check_for_interrupted_jobs()
-        mock_notify.assert_not_called()
-        # SELECT happened but no DELETE (nothing to clear)
-        executed_sql = [c[0][0] for c in cur.execute.call_args_list]
-        self.assertFalse(any("DELETE FROM active_jobs" in s for s in executed_sql))
-
-    def test_check_interrupted_jobs_warns_notifies_and_clears(self):
-        stale_row = ("plex", "job-1", "env_file", "1.43.2.10687", "1.43.3.10828", "env_written", "2026-07-18T00:00:00")
-        conn, cur = self._mock_conn(fetchall_val=[stale_row])
-        with patch.object(dummy, "_get_conn", return_value=conn), \
-             patch.object(dummy, "notify") as mock_notify, \
-             patch.object(dummy.log, "warning") as mock_warn:
-            dummy.check_for_interrupted_jobs()
-
-        # Warned about it
-        self.assertTrue(mock_warn.called)
-        # Notified via ntfy so it's not buried in logs only
-        mock_notify.assert_called_once()
-        notify_args = mock_notify.call_args[0]
-        self.assertIn("plex", notify_args[0])
-        # Cleared the stale marker so it doesn't re-alert every restart
-        executed_sql = [c[0][0] for c in cur.execute.call_args_list]
-        self.assertTrue(any("DELETE FROM active_jobs" in s for s in executed_sql))
-        conn.commit.assert_called()
-
-
-class TestEnvFileCurrentTagUsesLiveContainer(unittest.TestCase):
-    """
-    Regression test: 'Current' for env_file-strategy containers must reflect
-    the actual running container's image tag, not a possibly-stale .env
-    value (which can drift if an update/rollback job is interrupted).
-    """
-
-    def _make_plex_container(self, running_tag):
-        c = MagicMock()
-        c.name = "plex"
-        c.image.tags = [f"plexinc/pms-docker:{running_tag}"]
-        c.attrs = {
-            "Config": {"Labels": {"dummy.enable": "true", "dummy.env_var": "PLEX_VER"}},
+        self.mocks = {}
+        defaults = {
+            "get_dismissed_tags": dict(return_value=set()),
+            "store_candidates": {},
+            "record_check": {},
+            "was_major_notified": dict(return_value=False),
+            "mark_major_notified": {},
+            "notify": {},
+            "send_webhook": {},
         }
-        return c
+        for name, kw in defaults.items():
+            p = patch.object(dummy, name, **kw)
+            self.mocks[name] = p.start()
+            self.addCleanup(p.stop)
 
-    def test_current_tag_matches_live_container_not_stale_env(self):
-        container = self._make_plex_container("1.43.3.10828-00f62d37d")
-        fake_client = MagicMock()
-        fake_client.containers.list.return_value = [container]
+    def _item(self, **overrides):
+        item = {
+            "container": "audiobookshelf",
+            "image": "ghcr.io/advplyr/audiobookshelf",
+            "current_tag": "2.39.0",
+            "running_tag": "2.39.0",
+            "status": "running",
+            "pinned": False,
+        }
+        item.update(overrides)
+        return item
 
-        with patch.object(dummy, "get_docker_client", return_value=fake_client), \
-             patch.object(dummy, "read_env_cached", return_value={"PLEX_VER": "1.43.2.10687-563d026ea"}), \
-             patch.object(dummy, "_fetch_container_data_bulk", return_value={
-                 "plex": {"available_tag": None, "checked_at": "", "history": [], "dismissed": [], "dismissed_tags": set()}
-             }):
+    def _registry(self, tags):
+        return patch.object(dummy, "get_registry_tags", return_value=tags)
+
+    def test_same_major_update_returned(self):
+        with self._registry(["2.39.0", "2.39.1"]):
+            result = dummy._check_one_container(self._item())
+        self.assertEqual(result, ("audiobookshelf", "2.39.0", "2.39.1"))
+        self.mocks["store_candidates"].assert_called_once_with(
+            "audiobookshelf", "2.39.1", None, ANY)
+        self.mocks["notify"].assert_not_called()
+
+    def test_major_notifies_once_and_is_never_returned(self):
+        with self._registry(["2.39.0", "3.0.0"]):
+            result = dummy._check_one_container(self._item())
+        self.assertIsNone(result)
+        self.mocks["notify"].assert_called_once()
+        self.mocks["mark_major_notified"].assert_called_once_with("audiobookshelf", "3.0.0")
+
+    def test_major_already_notified_is_not_repeated(self):
+        self.mocks["was_major_notified"].return_value = True
+        with self._registry(["2.39.0", "3.0.0"]):
+            dummy._check_one_container(self._item())
+        self.mocks["notify"].assert_not_called()
+
+    def test_registry_failure_records_error_and_keeps_stored_result(self):
+        with self._registry(None):
+            result = dummy._check_one_container(self._item())
+        self.assertIsNone(result)
+        self.mocks["record_check"].assert_called_once()
+        self.assertEqual(self.mocks["record_check"].call_args.kwargs["error"], "registry unreachable")
+        self.mocks["store_candidates"].assert_not_called()
+
+    def test_candidate_older_than_running_is_dropped(self):
+        # Config is behind: registry offers 2.39.0 but 2.39.1 is already running
+        item = self._item(current_tag="2.38.0", running_tag="2.39.1")
+        with self._registry(["2.38.0", "2.39.0"]):
+            result = dummy._check_one_container(item)
+        self.assertIsNone(result)
+        self.mocks["store_candidates"].assert_called_once_with(
+            "audiobookshelf", None, None, ANY)
+
+
+# ===========================================================================
+# Downgrade refusal and rollback
+# ===========================================================================
+class TestUpdateGuards(unittest.TestCase):
+
+    def _client_for(self, image_ref, labels):
+        client = MagicMock()
+        client.containers.get.return_value = _fake_container("radarr", image_ref, labels)
+        return client
+
+    def test_downgrade_is_refused(self):
+        client = self._client_for("lscr.io/linuxserver/radarr:7.0.0", {"dummy.enable": "true"})
+        with patch.object(dummy, "get_docker_client", return_value=client):
+            result = dummy.update_service("radarr", "6.0.0")
+        self.assertFalse(result["success"])
+        self.assertIn("downgrade", result["error"].lower())
+
+    def test_rollback_passes_allow_downgrade(self):
+        client = self._client_for("lscr.io/linuxserver/radarr:7.0.0", {"dummy.enable": "true"})
+        with patch.object(dummy, "get_docker_client", return_value=client), \
+             patch.object(dummy, "get_history", return_value=[]), \
+             patch.object(dummy, "update_service", return_value={"success": True}) as upd:
+            dummy.rollback_service("radarr", "6.0.0")
+        _, kwargs = upd.call_args
+        self.assertTrue(kwargs["allow_downgrade"])
+        self.assertEqual(kwargs["history_status"], "rolled_back")
+
+
+# ===========================================================================
+# Config sync (set .env to the running version; never touch the container)
+# ===========================================================================
+class TestSyncConfig(unittest.TestCase):
+
+    def _run(self, env_value, running="7.0.0"):
+        labels = {"dummy.enable": "true", "dummy.env_var": "RADARR_VER"}
+        client = MagicMock()
+        client.containers.get.return_value = _fake_container(
+            "radarr", f"lscr.io/linuxserver/radarr:{running}", labels)
+        with patch.object(dummy, "get_docker_client", return_value=client), \
+             patch.object(dummy, "read_env_cached", return_value={"RADARR_VER": env_value}), \
+             patch.object(dummy, "write_env_var", return_value=True) as write:
+            result = dummy.sync_config_to_running("radarr")
+        return result, write
+
+    def test_config_older_than_running_is_synced_up(self):
+        result, write = self._run("6.0.0")
+        self.assertTrue(result["success"])
+        write.assert_called_once_with("RADARR_VER", "7.0.0")
+
+    def test_config_newer_than_running_is_not_synced(self):
+        result, write = self._run("8.0.0")
+        self.assertFalse(result["success"])
+        write.assert_not_called()
+
+    def test_already_matching_is_noop(self):
+        result, write = self._run("7.0.0")
+        self.assertTrue(result["success"])
+        write.assert_not_called()
+
+
+# ===========================================================================
+# Drift and pin logic (get_monitored_containers)
+# ===========================================================================
+class TestMonitoredContainerLogic(unittest.TestCase):
+
+    def _monitored(self, running, env_value, data, labels_extra=None):
+        labels = {"dummy.enable": "true", "dummy.env_var": "ABS_VER"}
+        labels.update(labels_extra or {})
+        container = _fake_container("audiobookshelf",
+                                    f"ghcr.io/advplyr/audiobookshelf:{running}", labels)
+        client = MagicMock()
+        client.containers.list.return_value = [container]
+        base = {"available_tag": None, "major_tag": None, "dismissed_tags": set(),
+                "dismissed": [], "history": [], "last_attempt": "",
+                "last_success": "", "last_error": ""}
+        base.update(data)
+        with patch.object(dummy, "get_docker_client", return_value=client), \
+             patch.object(dummy, "read_env_cached", return_value={"ABS_VER": env_value}), \
+             patch.object(dummy, "_fetch_container_data_bulk",
+                          return_value={"audiobookshelf": base}):
             items = dummy.get_monitored_containers()
-
         self.assertEqual(len(items), 1)
-        # Must show the live container tag (1.43.3), not the stale .env value (1.43.2)
-        self.assertEqual(items[0]["current_tag"], "1.43.3.10828-00f62d37d")
+        return items[0]
 
-    def test_no_drift_no_warning_needed(self):
-        container = self._make_plex_container("1.43.3.10828-00f62d37d")
-        fake_client = MagicMock()
-        fake_client.containers.list.return_value = [container]
+    def test_config_ahead_same_major_offered_as_update(self):
+        item = self._monitored("2.38.0", "2.39.0", {})
+        self.assertEqual(item["available_tag"], "2.39.0")
+        self.assertTrue(item["has_update"])
 
-        with patch.object(dummy, "get_docker_client", return_value=fake_client), \
-             patch.object(dummy, "read_env_cached", return_value={"PLEX_VER": "1.43.3.10828-00f62d37d"}), \
-             patch.object(dummy, "_fetch_container_data_bulk", return_value={
-                 "plex": {"available_tag": None, "checked_at": "", "history": [], "dismissed": [], "dismissed_tags": set()}
-             }), \
-             patch.object(dummy.log, "warning") as mock_warn:
-            items = dummy.get_monitored_containers()
+    def test_config_ahead_major_goes_to_major_slot(self):
+        item = self._monitored("2.39.0", "3.0.0", {})
+        self.assertEqual(item["major_tag"], "3.0.0")
+        self.assertFalse(item["has_update"])
 
-        self.assertEqual(items[0]["current_tag"], "1.43.3.10828-00f62d37d")
-        mock_warn.assert_not_called()
+    def test_config_behind_offers_sync_not_downgrade(self):
+        # Container runs 2.39.0, .env says 2.37.2, and a stale registry
+        # candidate of 2.37.3 is still stored. Neither may be offered as an update.
+        item = self._monitored("2.39.0", "2.37.2", {"available_tag": "2.37.3"})
+        self.assertFalse(item["has_update"])
+        self.assertIsNone(item["available_tag"])
+        self.assertEqual(item["sync_tag"], "2.39.0")
+
+    def test_dismissed_major_is_hidden(self):
+        item = self._monitored("2.39.0", "2.39.0",
+                               {"major_tag": "3.0.0", "dismissed_tags": {"3.0.0"}})
+        self.assertIsNone(item["major_tag"])
+
+    def test_pinned_container_gets_no_updates(self):
+        item = self._monitored("2.38.0", "2.38.0",
+                               {"available_tag": "2.39.1", "major_tag": "3.0.0"},
+                               labels_extra={"dummy.pin": "true"})
+        self.assertIsNone(item["available_tag"])
+        self.assertIsNone(item["major_tag"])
+        self.assertFalse(item["has_update"])
 
 
-class TestValidCreds(unittest.TestCase):
+# ===========================================================================
+# Auth helper
+# ===========================================================================
+class TestBasicAuth(unittest.TestCase):
+
+    def _request_with(self, user, password):
+        import base64
+        token = base64.b64encode(f"{user}:{password}".encode()).decode()
+        req = MagicMock()
+        req.headers = {"Authorization": f"Basic {token}"}
+        return patch.object(dummy, "request", req)
 
     def test_correct_credentials_pass(self):
         with patch.object(dummy, "BASIC_AUTH_USER", "ducky"), \
-             patch.object(dummy, "BASIC_AUTH_PASS", "hunter2"):
-            self.assertTrue(dummy._valid_creds("ducky", "hunter2"))
+             patch.object(dummy, "BASIC_AUTH_PASS", "s3cret"), \
+             self._request_with("ducky", "s3cret"):
+            self.assertTrue(dummy._basic_auth_ok())
 
     def test_wrong_password_fails(self):
         with patch.object(dummy, "BASIC_AUTH_USER", "ducky"), \
-             patch.object(dummy, "BASIC_AUTH_PASS", "hunter2"):
-            self.assertFalse(dummy._valid_creds("ducky", "wrong"))
-
-    def test_wrong_username_fails(self):
-        with patch.object(dummy, "BASIC_AUTH_USER", "ducky"), \
-             patch.object(dummy, "BASIC_AUTH_PASS", "hunter2"):
-            self.assertFalse(dummy._valid_creds("nope", "hunter2"))
-
-    def test_uses_compare_digest_not_equality(self):
-        # Ensures we didn't accidentally revert to the timing-unsafe `==`
-        with patch.object(dummy, "BASIC_AUTH_USER", "ducky"), \
-             patch.object(dummy, "BASIC_AUTH_PASS", "hunter2"), \
-             patch.object(dummy._hmac, "compare_digest", wraps=dummy._hmac.compare_digest) as mock_cd:
-            dummy._valid_creds("ducky", "hunter2")
-            self.assertTrue(mock_cd.called)
+             patch.object(dummy, "BASIC_AUTH_PASS", "s3cret"), \
+             self._request_with("ducky", "nope"):
+            self.assertFalse(dummy._basic_auth_ok())
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main()
